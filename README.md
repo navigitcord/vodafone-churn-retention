@@ -76,8 +76,9 @@ uvicorn app.main:app --reload
 
 [Swagger UI - Interactive API Docs](http://127.0.0.1:8000/docs)
 
+---
 
-# Architecture Diagram
+## Architecture Diagram
 
 
                         ┌────────────────────────────┐
