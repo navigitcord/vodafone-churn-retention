@@ -13,8 +13,39 @@ repo = CustomerRepository(DATA_PATH)
 service = RetentionService()
 
 
-@router.get("/retention/{customer_id}",response_model=RetentionResponse)
+@router.get("/retention/{customer_id}",response_model=RetentionResponse, responses={
+        200: {
+            "description": "Successful Response",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "customer_id": "2824-AHFTR",
+                        "churn_probability": 0.78,
+                        "risk_level": "high",
+                        "status": "at_risk",
+                        "action": "generate_retention_email",
+                        "email": {
+                            "subject": "Thank you for being a Vodafone customer..",
+                            "body": "Hi, we value your loyalty..."
+                        }
+                    }
+                }
+            }
+        }
+    }
+)
 async def get_retention_action(customer_id: str):
+    """
+    This endpoint predicts customer churn probability and generates a retention strategy.
+
+    Flow:
+    - Fetch customer data
+    - Run ML churn prediction
+    - If churn < threshold → return 'healthy'
+    - If churn ≥ threshold → generate personalized retention email using GenAI (Gemini)
+
+    Returns structured JSON response with optional email.
+    """
 
     # ----------------------------
     # STEP 1: FETCH CUSTOMER
@@ -37,9 +68,9 @@ async def get_retention_action(customer_id: str):
     try:
         result = await service.evaluate_customer(customer_id, customer_df)
 
-        latency = time.time() - start_time
+        latency_sec = time.time() - start_time
 
-        result["latency_ms"] = round(latency * 1000, 2)
+        result["latency_sec"] = round(latency_sec, 2)
         return result
 
     except Exception as e:

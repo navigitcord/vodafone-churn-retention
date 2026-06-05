@@ -1,7 +1,11 @@
+import re
 import os
 import json
 import httpx
+import asyncio
+import random
 from dotenv import load_dotenv
+from app.utils.prompt_builder import PromptBuilder
 
 load_dotenv()
 
@@ -10,7 +14,7 @@ class GenerationService:
     """
     Responsible for generating Vodafone-compliant retention emails using Gemini.
     Includes:
-    - Prompt engineering
+    - Call PromptBuilder
     - Async LLM call
     - Guardrails validation
     - Safe fallback
@@ -25,6 +29,8 @@ class GenerationService:
             f"{self.model}:generateContent?key={self.api_key}"
         )
 
+        self.prompt_builder = PromptBuilder()
+
     # ---------------------------
     # PUBLIC METHOD
     # ---------------------------
@@ -33,15 +39,17 @@ class GenerationService:
         Main entry point for email generation
         """
 
-        prompt = self._build_prompt(customer_id, context)
+        # STEP 1: Build prompt using dedicated module
+        prompt = self.prompt_builder.build_email_prompt(context)
 
         try:
+            # STEP 2: Call LLM
             response_text = await self._call_llm(prompt)
 
-            # print(response_text) # debug
-
+            # STEP 3: Parse response
             parsed = self._parse_response(response_text)
 
+            # STEP 4: Validate output
             validated = self._validate(parsed)
 
             if validated:
@@ -50,77 +58,15 @@ class GenerationService:
             return self._fallback_email(context)
 
         except Exception as e:
-            print(f"[GEN ERROR] {str(e)}")
             return self._fallback_email(context)
-
-    # ---------------------------
-    # PROMPT BUILDER
-    # ---------------------------
-    def _build_prompt(self, customer_id: str, context: dict):
-        """
-        Strict prompt with Vodafone tone + structured output requirement
-        """
-
-        return f"""
-You are a customer retention assistant for Vodafone.
-
-Your task is to generate a personalized retention email.
-
-STRICT RULES:
-- Follow Vodafone tone: friendly, clear, professional, reassuring
-- Do NOT invent discounts or offers
-- Use ONLY the customer data provided
-- Do NOT add extra commentary
-- Output MUST be valid JSON only
-
-EMAIL STRUCTURE REQUIRED:
-{{
-  "subject": "...",
-  "body": "..."
-}}
-
-CUSTOMER DATA:
-Customer ID: {customer_id}
-Tenure: {context.get("tenure")}
-Contract: {context.get("contract")}
-Monthly Charges: {context.get("monthly_charges")}
-Internet Service: {context.get("internet_service")}
-Tech Support: {context.get("tech_support")}
-Streaming TV: {context.get("streaming_tv")}
-Streaming Movies: {context.get("streaming_movies")}
-Payment Method: {context.get("payment_method")}
-
-BRAND GUIDELINES (IMPORTANT):
-- Friendly and approachable tone
-- Short sentences
-- Bullet points in body
-- Positive and reassuring language
-- No aggressive sales language
-
-EMAIL REQUIREMENTS:
-1. Subject should be engaging but simple
-2. Body must include:
-   - Greeting
-   - Appreciation message
-   - 2–3 bullet benefits based on usage
-   - Gentle CTA
-   - Warm closing
-
-Return ONLY JSON.
-""".strip()
 
     # ---------------------------
     # GEMINI API CALL (ASYNC)
     # ---------------------------
-    async def _call_llm(self, prompt: str):
+    async def _call_llm(self, prompt: str, retries: int = 3) -> str:
         """
-        Async call to Gemini Flash
+        Robust Gemini API call with retry + exponential backoff
         """
-        print("CALLING GEMINI...")
-
-        headers = {
-            "Content-Type": "application/json"
-        }
 
         payload = {
             "contents": [
@@ -130,39 +76,67 @@ Return ONLY JSON.
             ]
         }
 
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                self.endpoint,
-                headers=headers,
-                json=payload
-            )
+        async with httpx.AsyncClient(timeout=30) as client:
 
-        if response.status_code != 200:
-            raise Exception(f"LLM API failed: {response.text}")
+            for attempt in range(retries):
+                try:
+                    response = await client.post(self.endpoint, json=payload)
 
-        data = response.json()
+                    # If success
+                    if response.status_code == 200:
+                        data = response.json()
+                        return data["candidates"][0]["content"]["parts"][0]["text"]
 
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+                    # If rate limited or server error → retry
+                    if response.status_code in [429, 500, 503]:
+                        wait_time = (2 ** attempt) + random.uniform(0, 1)
+                        print(f"[LLM RETRY] Attempt {attempt+1}, waiting {wait_time:.2f}s")
+                        await asyncio.sleep(wait_time)
+                        continue
+
+                    # Other errors → fail fast
+                    response.raise_for_status()
+
+                except Exception as e:
+                    print(f"[LLM ERROR] Attempt {attempt+1}: {str(e)}")
+
+                    if attempt == retries - 1:
+                        raise
+
+                    wait_time = (2 ** attempt)
+                    await asyncio.sleep(wait_time)
+
+        raise Exception("LLM failed after retries")
 
     # ---------------------------
     # RESPONSE PARSER
     # ---------------------------
     def _parse_response(self, response_text: str):
         """
-        Extract JSON safely from LLM response
+        Robust JSON extraction from LLM output
         """
 
-        try:
-            # clean response (in case model adds text)
-            start = response_text.find("{")
-            end = response_text.rfind("}") + 1
-
-            json_str = response_text[start:end]
-
-            return json.loads(json_str)
-
-        except Exception:
+        if not response_text:
             return None
+
+        try:
+            # STEP 1: direct parse
+            return json.loads(response_text)
+
+        except json.JSONDecodeError:
+            pass
+
+        try:
+            # STEP 2: extract JSON block using regex
+            match = re.search(r"\{.*\}", response_text, re.DOTALL)
+            if match:
+                return json.loads(match.group(0))
+
+        except Exception as e:
+            print(f"[PARSE ERROR] Regex extraction failed: {str(e)}")
+
+        print("[PARSE ERROR] Completely invalid JSON from LLM")
+        return None
 
     # ---------------------------
     # GUARDRAILS
@@ -182,7 +156,7 @@ Return ONLY JSON.
 
         body = data.get("body", "").lower()
 
-        forbidden_words = [ "guarantee", "free money", "discount", "cashback" ]
+        forbidden_words = [ "guarantee", "free money", "cashback" ]
 
         if any(word in body for word in forbidden_words):
             return None
@@ -197,27 +171,16 @@ Return ONLY JSON.
     # ---------------------------
     def _fallback_email(self, context: dict):
         """
-        Safe deterministic email if LLM fails
+        Safe fallback when LLM fails
         """
 
         return {
             "subject": "We value your connection with Vodafone",
-            "body": f"""
-Hi,
-
-We truly appreciate your continued trust in Vodafone.
-
-Based on your usage, we want to ensure you're getting the best experience:
-- Reliable connectivity tailored to your needs
-- Dedicated support whenever you need help
-- Flexible plans designed for you
-
-If you’d like to explore better options, we’re here to help.
-
-Thank you for being with us.
-
-Best regards,  
-Vodafone Customer Care Team
-""".strip(),
-            "fallback": True
+            "body": (
+                "Hi,\n\n"
+                "We truly appreciate having you as our customer.\n"
+                "We’re continuously working to improve your experience.\n\n"
+                "If you need any assistance, our support team is here to help.\n\n"
+                "Best regards,\nVodafone Team"
+            )
         }

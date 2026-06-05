@@ -2,6 +2,8 @@ from app.services.prediction_service import PredictionService
 from app.services.generation_service import GenerationService
 from app.core.config import CHURN_THRESHOLD
 import copy
+import traceback
+
 
 
 class RetentionService:
@@ -28,53 +30,64 @@ class RetentionService:
         # print("DEBUG COLUMNS:\n", customer_df.columns)
         print("DEBUG SAMPLE ROW:\n", customer_df.iloc[0])
         customer_df = copy.deepcopy(customer_df)
-        # Step 1: ML Prediction
-        prediction_result = self.prediction_service.predict(customer_df)
 
-        churn_prob = float(prediction_result["churn_probability"])
-        risk_level = prediction_result["risk_level"]
+        try:
+            # Step 1: ML Prediction
+            prediction_result = self.prediction_service.predict(customer_df)
 
-        # 🔥 FREEZE DECISION (VERY IMPORTANT)
-        is_high_risk = churn_prob >= CHURN_THRESHOLD
-        #debug
-        print("CHURN PROB:", churn_prob)
-        print("THRESHOLD:", CHURN_THRESHOLD)
-        print("HIGH RISK?:", is_high_risk)
+            churn_prob = float(prediction_result["churn_probability"])
+            risk_level = prediction_result["risk_level"]
 
-        # ---------------------------
-        # LOW RISK FLOW
-        # ---------------------------
-        if not is_high_risk:
-            print("LOW RISK FLOW → NO GEMINI")
+            # 🔥 FREEZE DECISION (VERY IMPORTANT)
+            is_high_risk = churn_prob >= CHURN_THRESHOLD
+            #debug
+            print("CHURN PROB:", churn_prob)
+            print("THRESHOLD:", CHURN_THRESHOLD)
+            print("HIGH RISK?:", is_high_risk)
+
+            # ---------------------------
+            # LOW RISK FLOW
+            # ---------------------------
+            if not is_high_risk:
+                print("LOW RISK FLOW → NO GEMINI")
+                return {
+                    "customer_id": customer_id,
+                    "churn_probability": churn_prob,
+                    "risk_level": risk_level,
+                    "status": "healthy",
+                    "action": "none"
+                }
+
+            # ---------------------------
+            # HIGH RISK FLOW
+            # ---------------------------
+            print("HIGH RISK FLOW → CALLING GEMINI")
+
+            context = self._build_context(customer_df)
+
+            email = await self.generation_service.generate_email(
+                customer_id,
+                context
+            )
+
+
             return {
                 "customer_id": customer_id,
                 "churn_probability": churn_prob,
                 "risk_level": risk_level,
-                "status": "healthy",
-                "action": "none"
+                "status": "at_risk",
+                "action": "generate_retention_email",
+                "email": email
             }
+        except Exception as e:
+            print("[RETENTION SERVICE ERROR]", str(e))
+            traceback.print_exc()
 
-        # ---------------------------
-        # HIGH RISK FLOW
-        # ---------------------------
-        print("HIGH RISK FLOW → CALLING GEMINI")
-
-        context = self._build_context(customer_df)
-
-        email = await self.generation_service.generate_email(
-            customer_id=customer_id,
-            context=context
-        )
-
-
-        return {
-            "customer_id": customer_id,
-            "churn_probability": churn_prob,
-            "risk_level": risk_level,
-            "status": "at_risk",
-            "action": "generate_retention_email",
-            "email": email
-        }
+            return {
+                "customer_id": customer_id,
+                "status": "error",
+                "message": str(e)
+            }
 
     # ---------------------------
     # CONTEXT BUILDER (LLM INPUT SAFETY LAYER)

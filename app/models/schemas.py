@@ -9,4 +9,4 @@ class RetentionResponse(BaseModel):
     status: str
     action: str
     email: Optional[Dict[str, Any]] = None
-    latency_ms: Optional[float] = None
+    latency_sec: Optional[float] = None
